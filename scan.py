@@ -6,6 +6,7 @@ Cドライブをスキャンして、ファイル種類別集計・大容量フ�
 import argparse
 import hashlib
 import html
+import json  # ← この1行を追加
 import os
 import time
 from collections import defaultdict
@@ -156,6 +157,72 @@ def format_size(size: int) -> str:
         size /= 1024
     return f"{size:.1f} PB"
 
+def to_summary_dict(
+    scan_root: str,
+    ext_summary: list[dict],
+    largest: list[dict],
+    duplicates: list[list[dict]] | None,
+    elapsed: float,
+    total_files: int,
+    total_size: int,
+    top_dup: int,
+) -> dict:
+    """結果を辞書化する（JSON出力用）"""
+
+    # 拡張子別: 人間用サイズ表記を追加
+    ext_with_human = [
+        {**item, "size_human": format_size(item["size"])}
+        for item in ext_summary
+    ]
+
+    # 大容量Top: 人間用サイズ表記を追加
+    largest_with_human = [
+        {**item, "size_human": format_size(item["size"])}
+        for item in largest
+    ]
+
+    # 重複: 削減可能容量が大きい順にソートして上位N件のみ出力
+    if duplicates is None:
+        dup_data = None
+        dup_total_groups = 0
+        dup_total_wasted = 0
+    else:
+        sorted_dups = sorted(
+            duplicates,
+            key=lambda g: g[0]["size"] * (len(g) - 1),
+            reverse=True,
+        )
+        dup_total_groups = len(sorted_dups)
+        dup_total_wasted = sum(g[0]["size"] * (len(g) - 1) for g in sorted_dups)
+
+        dup_data = []
+        for group in sorted_dups[:top_dup]:
+            wasted = group[0]["size"] * (len(group) - 1)
+            dup_data.append({
+                "size": group[0]["size"],
+                "size_human": format_size(group[0]["size"]),
+                "count": len(group),
+                "wasted_size": wasted,
+                "wasted_size_human": format_size(wasted),
+                "paths": [f["path"] for f in group],
+            })
+
+    return {
+        "scan_root": scan_root,
+        "scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "elapsed_sec": round(elapsed, 1),
+        "total_files": total_files,
+        "total_size": total_size,
+        "total_size_human": format_size(total_size),
+        "ext_summary": ext_with_human,
+        "largest": largest_with_human,
+        "duplicates": dup_data,
+        "duplicates_total_groups": dup_total_groups,
+        "duplicates_shown": len(dup_data) if dup_data else 0,
+        "duplicates_total_wasted": dup_total_wasted,
+        "duplicates_total_wasted_human": format_size(dup_total_wasted),
+    }
+
 
 def render_html(
     scan_root: str,
@@ -189,13 +256,13 @@ def render_html(
         </tr>"""
 
     ext_html = f"""
-    <div class="section">
-        <h2>ファイル種類別 集計</h2>
+    <details class="section">
+        <summary>ファイル種類別 集計（{len(ext_summary):,} 種類）</summary>
         <table>
             <thead><tr><th>拡張子</th><th>件数</th><th>容量</th></tr></thead>
             <tbody>{ext_rows}</tbody>
         </table>
-    </div>
+    </details>
     """
 
     # --- 大容量ファイル Top20 テーブル ---
@@ -209,29 +276,29 @@ def render_html(
         </tr>"""
 
     large_html = f"""
-    <div class="section">
-        <h2>容量が大きいファイル Top20</h2>
+    <details class="section">
+        <summary>容量が大きいファイル Top20</summary>
         <table>
             <thead><tr><th>#</th><th>パス</th><th>容量</th></tr></thead>
             <tbody>{large_rows}</tbody>
         </table>
-    </div>
+    </details>
     """
 
     # --- 重複ファイル一覧 ---
     if duplicates is None:
         dup_html = """
-        <div class="section">
-            <h2>重複ファイル</h2>
+        <details class="section">
+            <summary>重複ファイル（スキップ）</summary>
             <p>--skip-hash が指定されたためスキップしました。</p>
-        </div>
+        </details>
         """
     elif not duplicates:
         dup_html = """
-        <div class="section">
-            <h2>重複ファイル</h2>
+        <details class="section">
+            <summary>重複ファイル（0 件）</summary>
             <p>重複ファイルは見つかりませんでした。</p>
-        </div>
+        </details>
         """
     else:
         dup_blocks = ""
@@ -252,10 +319,10 @@ def render_html(
 
         total_wasted = sum(g[0]["size"] * (len(g) - 1) for g in duplicates)
         dup_html = f"""
-        <div class="section">
-            <h2>重複ファイル（{len(duplicates):,} グループ / 削減可能: {format_size(total_wasted)}）</h2>
+        <details class="section">
+            <summary>重複ファイル（{len(duplicates):,} グループ / 削減可能: {format_size(total_wasted)}）</summary>
             {dup_blocks}
-        </div>
+        </details>
         """
 
     # --- HTML全体 ---
@@ -293,6 +360,16 @@ def render_html(
             border-radius: 8px;
             margin-top: 20px;
             box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        }}
+        summary {{
+            font-size: 1.3em;
+            font-weight: bold;
+            color: #0d6efd;
+            cursor: pointer;
+            padding: 5px 0;
+        }}
+        summary:hover {{
+            color: #0a58ca;
         }}
         table {{
             border-collapse: collapse;
@@ -352,10 +429,17 @@ def main():
     parser.add_argument("--path", default="C:\\", help="スキャン対象パス（デフォルト: C:\\）")
     parser.add_argument("--output", default="output/report.html", help="出力先（デフォルト: output/report.html）")
     parser.add_argument("--skip-hash", action="store_true", help="重複ファイル検出をスキップする")
+    parser.add_argument("--json", action="store_true", help="JSON形式で出力する（出力先は output/report.json）")
+    parser.add_argument("--top-dup", type=int, default=100, help="JSON出力時に含める重複グループ数（容量大きい順、デフォルト100）")
     args = parser.parse_args()
 
     scan_root = Path(args.path).resolve()
-    output_path = Path(args.output)
+
+    # JSON指定時は出力先を変更（既存のreport.htmlを上書きしない）
+    if args.json:
+        output_path = Path("output/report.json")
+    else:
+        output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"スキャン開始: {scan_root}")
@@ -387,22 +471,38 @@ def main():
         print("[4/4] 重複ファイル検出中...")
         duplicates = find_duplicates(files)
 
-    # 5. HTML出力
+    # 5. 出力
     elapsed = time.time() - start
-    report = render_html(
-        scan_root=str(scan_root),
-        ext_summary=ext_summary,
-        largest=largest,
-        duplicates=duplicates,
-        elapsed=elapsed,
-        total_files=len(files),
-        total_size=total_size,
-    )
 
-    output_path.write_text(report, encoding="utf-8")
+    if args.json:
+        data = to_summary_dict(
+            scan_root=str(scan_root),
+            ext_summary=ext_summary,
+            largest=largest,
+            duplicates=duplicates,
+            elapsed=elapsed,
+            total_files=len(files),
+            total_size=total_size,
+            top_dup=args.top_dup,
+        )
+        output_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    else:
+        report = render_html(
+            scan_root=str(scan_root),
+            ext_summary=ext_summary,
+            largest=largest,
+            duplicates=duplicates,
+            elapsed=elapsed,
+            total_files=len(files),
+            total_size=total_size,
+        )
+        output_path.write_text(report, encoding="utf-8")
+
     print(f"\nレポート出力: {output_path.resolve()}")
     print(f"処理時間: {elapsed:.1f} 秒")
-
 
 if __name__ == "__main__":
     main()
